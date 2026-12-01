@@ -9,6 +9,7 @@ const db = openDb(DATA_DIR);
 const store = createStore(db);
 
 const app = express();
+app.set('trust proxy', 1); // Behind Render's proxy, req.ip is the proxy unless this is set — rate limits would be shared by all users
 app.use(express.json({ limit: '100kb' }));
 // Security headers first, so static files get them too
 app.use((req, res, next) => {
@@ -42,12 +43,14 @@ function requireRole(role) {
   return (req, res, next) => (req.user.role === role ? next() : res.status(403).json({ error: 'Wrong role' }));
 }
 function send(res, code, obj) { return res.status(code).json(obj); }
+// Secure flag only when the request actually arrived over HTTPS (Render), so local HTTP still works
+function sessionCookie(req, token, maxAge) { return `wt_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${req.secure ? '; Secure' : ''}`; }
 function validEmail(e) { return typeof e === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e); }
 // SQLite datetime format, so expiry compares correctly against datetime('now')
 function sqliteExpiry(days) { return new Date(Date.now() + days * 24 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19); }
 
 // Auth rate limits, per IP, in memory: 20 attempts per 15 minutes per endpoint
-const attempts = { login: new Map(), register: new Map() };
+const attempts = { login: new Map(), register: new Map(), link: new Map() };
 function authAllowed(kind, ip) {
   const now = Date.now();
   const list = (attempts[kind].get(ip) || []).filter((t) => now - t < 15 * 60 * 1000);
@@ -55,6 +58,16 @@ function authAllowed(kind, ip) {
   return list.length < 20;
 }
 function recordAttempt(kind, ip) { attempts[kind].set(ip, [...(attempts[kind].get(ip) || []), Date.now()]); }
+// Prune stale IPs so the in-memory maps don't grow forever
+setInterval(() => {
+  const now = Date.now();
+  for (const map of Object.values(attempts)) {
+    for (const [ip, list] of map) {
+      const kept = list.filter((t) => now - t < 15 * 60 * 1000);
+      if (kept.length) map.set(ip, kept); else map.delete(ip);
+    }
+  }
+}, 15 * 60 * 1000).unref();
 
 app.post('/api/auth/register', (req, res) => {
   const ip = req.ip || 'unknown';
@@ -69,7 +82,7 @@ app.post('/api/auth/register', (req, res) => {
   const user = store.getUserById(info.lastInsertRowid);
   const token = newToken();
   store.createSession(hashToken(token), user.id, sqliteExpiry(30));
-  res.setHeader('Set-Cookie', `wt_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 24 * 3600}`);
+  res.setHeader('Set-Cookie', sessionCookie(req, token, 30 * 24 * 3600));
   return send(res, 201, { user });
 });
 
@@ -82,13 +95,13 @@ app.post('/api/auth/login', (req, res) => {
   const user = store.getUserById(row.id);
   const token = newToken();
   store.createSession(hashToken(token), user.id, sqliteExpiry(30));
-  res.setHeader('Set-Cookie', `wt_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 24 * 3600}`);
+  res.setHeader('Set-Cookie', sessionCookie(req, token, 30 * 24 * 3600));
   return send(res, 200, { user });
 });
 
 app.post('/api/auth/logout', auth, (req, res) => {
   store.deleteSession(hashToken(parseCookie(req).wt_session));
-  res.setHeader('Set-Cookie', 'wt_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+  res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
   return send(res, 200, { ok: true });
 });
 
@@ -141,6 +154,9 @@ app.post('/api/routines/:id/duplicate', auth, (req, res) => {
 });
 
 app.post('/api/link', auth, requireRole('client'), (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!authAllowed('link', ip)) return send(res, 429, { error: 'Too many attempts, try again later' });
+  recordAttempt('link', ip);
   const code = String((req.body || {}).code || '').trim().toUpperCase();
   const trainer = store.getUserByInvite(code);
   if (!trainer) return send(res, 404, { error: 'Invite code not found' });
@@ -210,9 +226,10 @@ app.post('/api/workouts/:id/sets', auth, (req, res) => {
   if (!Number.isInteger(exId) || exId < 1 || !store.getExercise(exId)) return send(res, 400, { error: 'Unknown exercise' });
   if (!set_index) return send(res, 400, { error: 'Exercise and set required' });
   if (!Number.isInteger(Number(set_index)) || Number(set_index) < 1) return send(res, 400, { error: 'Set must be a positive number' });
-  for (const [key, v] of [['reps', reps], ['weight', weight], ['rpe', rpe]]) {
-    if (v !== undefined && v !== null && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) return send(res, 400, { error: `${key} must be a number` });
-  }
+  // A completed set needs at least 1 rep; blank reps used to log a 0-rep set as done
+  if (reps !== undefined && reps !== null && (!Number.isInteger(reps) || reps < 1)) return send(res, 400, { error: 'Reps must be a whole number of 1 or more' });
+  if (weight !== undefined && weight !== null && (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 0)) return send(res, 400, { error: 'Weight must be a number' });
+  if (rpe !== undefined && rpe !== null && (typeof rpe !== 'number' || !Number.isFinite(rpe) || rpe < 0 || rpe > 10)) return send(res, 400, { error: 'RPE must be between 0 and 10' });
   // Mark a planned set complete, or add an extra set
   const existing = store.db.prepare('SELECT * FROM workout_sets WHERE workout_id=? AND exercise_id=? AND set_index=?').get(workout.id, exId, set_index);
   if (existing) {
@@ -238,7 +255,10 @@ app.get('/api/progress/:exerciseId', auth, (req, res) => {
 
 app.post('/api/body-weight', auth, (req, res) => {
   const { date, weight } = req.body || {};
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '') || !Number.isFinite(Number(weight)) || Number(weight) <= 0) return send(res, 400, { error: 'Date (YYYY-MM-DD) and a positive weight required' });
+  // Format alone isn't enough: 2026-13-45 matches YYYY-MM-DD but isn't a real date
+  const parsed = typeof date === 'string' ? new Date(date + 'T00:00:00Z') : null;
+  const realDate = parsed && !isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+  if (!realDate || !Number.isFinite(Number(weight)) || Number(weight) <= 0) return send(res, 400, { error: 'A real date (YYYY-MM-DD) and a positive weight required' });
   store.addBodyWeight(req.user.id, date, Number(weight));
   return send(res, 201, { ok: true });
 });

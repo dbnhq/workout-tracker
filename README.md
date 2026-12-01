@@ -27,7 +27,7 @@ The full trainer → client loop, in about two minutes:
 1. **Trainer signs up.** Open http://localhost:3000, register with role **trainer**. The Coach tab shows a 6-character invite code — share it with a client.
 2. **Client links.** Register a second account with role **client**, open the Coach tab, paste the invite code, click **Link trainer**.
 3. **Trainer builds a routine.** On the Routines tab, pick exercises from the 32-exercise library, set sets/reps/weight, and optionally group two exercises as a superset (Superset A/B/C). Save it.
-4. **Trainer assigns it.** On the Coach tab, click **Assign routine…** next to the client's name and pick the routine.
+4. **Trainer assigns it.** On the Coach tab, pick a routine from the dropdown next to the client's name and click **Assign**.
 5. **Client logs the workout.** On the Today tab the assigned routine appears — start it, tap **Done** per set (the rest timer starts automatically), add extra sets if needed, then **Finish workout**.
 6. **Trainer coaches.** On the Coach tab, click the client to see their recent workouts, stats, and assigned program. Send feedback; the client sees it on their Coach tab.
 7. **Client tracks progress.** The Progress tab shows recent total volume, per-exercise best weight, and estimated 1RM.
@@ -43,6 +43,10 @@ npm run backup   # writes backups/workout-tracker-YYYY-MM-DD-HHmmss.db
 The script uses SQLite's online backup, so it is safe to run while the server is up — no half-copied WAL file. Keep the backup file somewhere off the machine.
 
 **Restore:** stop the server, replace `data/workout-tracker.db` with the backup file, delete `data/workout-tracker.db-wal` and `data/workout-tracker.db-shm` if present, and start the server again. The smoke test verifies a backup restores with users, exercises, and finished workouts intact.
+
+## Deploy (Render demo)
+
+`render.yaml` defines a free Render web service — no code changes or env vars needed. Create it from the Render dashboard (New → Blueprint, pick this repo) or `render blueprint launch`. Free-plan notes: the service spins down after 15 minutes without traffic (about a minute to wake), and saved data is wiped on restart because the filesystem is ephemeral — a throwaway demo, not a persistent host.
 
 ## Design docs
 

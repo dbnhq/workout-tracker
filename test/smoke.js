@@ -91,6 +91,21 @@ async function main() {
     // A set for an unknown exercise is rejected, not a 500 from the foreign key
     const unknownSet = await req(`/api/workouts/${ssWorkout.body.id}/sets`, 'POST', { exercise_id: 99999, set_index: 1, reps: 8 }, tCookie);
     assert.equal(unknownSet.status, 400, JSON.stringify(unknownSet.body));
+    // A 0-rep set is rejected, not logged as done
+    const zeroReps = await req(`/api/workouts/${ssWorkout.body.id}/sets`, 'POST', { exercise_id: ssFirst.exercise_id, set_index: ssFirst.set_index, reps: 0, weight: 60 }, tCookie);
+    assert.equal(zeroReps.status, 400, JSON.stringify(zeroReps.body));
+    // Quick workout (no routine) can gain exercises: add a set for a fresh exercise
+    const quick = await req('/api/workouts', 'POST', { title: 'Quick check' }, cCookie);
+    assert.equal(quick.status, 201, JSON.stringify(quick.body));
+    assert.deepEqual(quick.body.sets, []);
+    const quickSet = await req(`/api/workouts/${quick.body.id}/sets`, 'POST', { exercise_id: ex.body.exercises[3].id, set_index: 1, reps: 10, weight: 40 }, cCookie);
+    assert.equal(quickSet.status, 200, JSON.stringify(quickSet.body));
+    assert.equal(quickSet.body.sets.length, 1);
+    // Body-weight rejects impossible dates, accepts real ones
+    const badDate = await req('/api/body-weight', 'POST', { date: '2026-13-45', weight: 80 }, cCookie);
+    assert.equal(badDate.status, 400, JSON.stringify(badDate.body));
+    const goodDate = await req('/api/body-weight', 'POST', { date: '2026-12-01', weight: 80 }, cCookie);
+    assert.equal(goodDate.status, 201, JSON.stringify(goodDate.body));
     // Blank or non-string text fields are rejected or defaulted, never a 500
     const blankName = await req('/api/auth/register', 'POST', { name: '   ', email: 'blank@example.com', password: 'password123', role: 'client' });
     assert.equal(blankName.status, 400, JSON.stringify(blankName.body));
@@ -113,6 +128,13 @@ async function main() {
     }
     const limited = await req('/api/auth/login', 'POST', { email: 'nobody@example.com', password: 'wrongpassword' });
     assert.equal(limited.status, 429, JSON.stringify(limited.body));
+    // Link rate limit: 20 attempts per 15 minutes (one link already used above), then 429
+    for (let i = 0; i < 19; i++) {
+      const bad = await req('/api/link', 'POST', { code: 'XXXXXX' }, cCookie);
+      assert.equal(bad.status, 404, `link attempt ${i + 1}: ${JSON.stringify(bad.body)}`);
+    }
+    const linkLimited = await req('/api/link', 'POST', { code: 'XXXXXX' }, cCookie);
+    assert.equal(linkLimited.status, 429, JSON.stringify(linkLimited.body));
     // PWA files are served
     const sw = await fetch(base + '/sw.js');
     assert.equal(sw.status, 200);

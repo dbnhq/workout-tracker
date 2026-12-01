@@ -80,24 +80,43 @@ function renderActive(sets, routineExercises = []) {
       body.push(`<div class="superset"><p class="superset-label">Superset ${groupLetter(g)} — alternate these exercises</p>${parts.join('')}</div>`);
     } else body.push(blocks[i].html);
   }
-  $('#activeWorkout').innerHTML = `<h3>Workout in progress</h3>` + body.join('') + `<div class="row"><button id="finishBtn">Finish workout</button><span id="restOut" class="small"></span></div>`;
+  $('#activeWorkout').innerHTML = `<h3>Workout in progress</h3>` + body.join('') + `<div class="row"><select id="addActiveEx">${exercises.map((e) => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select><button id="addActiveExBtn" class="secondary">Add exercise</button></div>` + `<div class="row"><button id="finishBtn">Finish workout</button><span id="restOut" class="small"></span></div>`;
   document.querySelectorAll('[data-done]').forEach((b) => (b.onclick = async () => {
     const [exId, idx] = b.dataset.done.split(':');
     // inputs in the same row
     const row = b.parentElement;
     const r = row.querySelector('[data-f="reps"]').value, w = row.querySelector('[data-f="weight"]').value;
-    await api(`/api/workouts/${activeId}/sets`, 'POST', { exercise_id: Number(exId), set_index: Number(idx), reps: Number(r), weight: Number(w) });
-    row.classList.add('done'); startRest(90);
+    if (r === '' || Number(r) < 1) { alert('Enter reps for this set first.'); return; }
+    try {
+      await api(`/api/workouts/${activeId}/sets`, 'POST', { exercise_id: Number(exId), set_index: Number(idx), reps: Number(r), weight: w === '' ? null : Number(w) });
+    } catch (e) { alert(e.message); return; }
+    row.classList.add('done');
+    // Rest comes from the routine's per-exercise setting, not a fixed 90s
+    const planned = lastRoutineExercises.find((e) => e.exercise_id === Number(exId));
+    startRest(planned && planned.rest_seconds ? planned.rest_seconds : 90);
   }));
   document.querySelectorAll('[data-addset]').forEach((b) => (b.onclick = async () => {
     const d = await api(`/api/workouts/${activeId}/sets`, 'POST', { exercise_id: Number(b.dataset.addset), set_index: Number(b.dataset.next), reps: 10, weight: null });
     renderActive(d.sets, lastRoutineExercises);
   }));
-  $('#finishBtn').onclick = async () => { await api(`/api/workouts/${activeId}/finish`, 'POST', {}); activeId = null; $('#activeWorkout').innerHTML = '<p>Workout saved. Nice work.</p>'; loadAll(); };
+  $('#addActiveExBtn').onclick = async () => {
+    const exId = Number($('#addActiveEx').value);
+    const existing = sets.filter((s) => s.exercise_id === exId);
+    const next = existing.length ? Math.max(...existing.map((s) => s.set_index)) + 1 : 1;
+    const d = await api(`/api/workouts/${activeId}/sets`, 'POST', { exercise_id: exId, set_index: next, reps: 10, weight: null });
+    renderActive(d.sets, lastRoutineExercises);
+  };
+  $('#finishBtn').onclick = async () => { clearInterval(restTimer); await api(`/api/workouts/${activeId}/finish`, 'POST', {}); activeId = null; $('#activeWorkout').innerHTML = '<p>Workout saved. Nice work.</p>'; loadAll(); };
 }
 function startRest(sec) {
   clearInterval(restTimer); let t = sec;
-  restTimer = setInterval(() => { t--; $('#restOut').textContent = t > 0 ? `Rest: ${t}s` : 'Go — next set'; if (t <= 0) clearInterval(restTimer); }, 1000);
+  restTimer = setInterval(() => {
+    t--;
+    const el = $('#restOut');
+    if (!el) { clearInterval(restTimer); return; } // Workout finished while the timer ran: stop quietly
+    el.textContent = t > 0 ? `Rest: ${t}s` : 'Go — next set';
+    if (t <= 0) clearInterval(restTimer);
+  }, 1000);
 }
 function renderRoutines() {
   $('#rExercises').innerHTML = '';
@@ -118,7 +137,7 @@ $('#saveRoutineBtn').onclick = async () => {
 };
 async function renderHistory() {
   const d = await api('/api/workouts');
-  $('#historyList').innerHTML = d.workouts.length ? d.workouts.map((w) => `<div><strong>${esc(w.title)}</strong> <span class="small">${new Date(w.started_at).toLocaleDateString()} ${w.finished_at ? '· finished' : '· in progress'}</span><div class="small">${w.sets.filter((s) => s.completed).map((s) => `${esc(s.name)} ${s.reps}x${s.weight ?? ''}`).join(', ')}</div></div>`).join('') : '<p class="small">No workouts yet. Start one on Today.</p>';
+  $('#historyList').innerHTML = d.workouts.length ? d.workouts.map((w) => `<div><strong>${esc(w.title)}</strong> <span class="small">${String(w.started_at).slice(0, 10)} ${w.finished_at ? '· finished' : '· in progress'}</span><div class="small">${w.sets.filter((s) => s.completed).map((s) => `${esc(s.name)} ${s.reps}x${s.weight ?? ''}`).join(', ')}</div></div>`).join('') : '<p class="small">No workouts yet. Start one on Today.</p>';
 }
 async function renderCoach() {
   if (me.role === 'trainer') {
@@ -130,14 +149,14 @@ async function renderCoach() {
       const cd = await api(`/api/trainer/clients/${b.dataset.client}/workouts`);
       const pr = await api(`/api/trainer/clients/${b.dataset.client}/routines`);
       const prog = pr.routines.length ? `<h3>Assigned program</h3>` + pr.routines.map((r) => `<div><strong>${esc(r.title)}</strong><div class="small">${formatRoutineExercises(r.exercises)}</div></div>`).join('') : '<p class="small">No routines assigned yet.</p>';
-      $('#clientDetail').innerHTML = `<h3>Recent workouts</h3><p class="small">${cd.stats.workouts} workouts · ${cd.stats.volume} volume</p>` + cd.workouts.slice(0, 5).map((w) => `<div><strong>${esc(w.title)}</strong> <span class="small">${new Date(w.started_at).toLocaleDateString()}</span></div>`).join('') + prog + `<div class="row"><input id="fbBody" placeholder="Feedback for this client"><button id="fbBtn">Send feedback</button></div>`;
-      $('#fbBtn').onclick = async () => { await api('/api/feedback', 'POST', { client_id: Number(b.dataset.client), body: $('#fbBody').value }); alert('Feedback sent.'); };
+      $('#clientDetail').innerHTML = `<h3>Recent workouts</h3><p class="small">${cd.stats.workouts} workouts · ${cd.stats.volume} volume</p>` + cd.workouts.slice(0, 5).map((w) => `<div><strong>${esc(w.title)}</strong> <span class="small">${String(w.started_at).slice(0, 10)}</span></div>`).join('') + prog + `<div class="row"><input id="fbBody" placeholder="Feedback for this client"><button id="fbBtn">Send feedback</button></div>`;
+      $('#fbBtn').onclick = async () => { try { await api('/api/feedback', 'POST', { client_id: Number(b.dataset.client), body: $('#fbBody').value }); alert('Feedback sent.'); } catch (e) { alert(e.message); } };
     }));
     document.querySelectorAll('[data-assign]').forEach((b) => (b.onclick = async () => {
       const sel = document.querySelector(`[data-assign-sel="${b.dataset.assign}"]`);
       if (!sel || !sel.value) { alert('Create a routine first.'); return; }
-      await api(`/api/routines/${sel.value}/assign`, 'POST', { client_id: Number(b.dataset.assign) });
-      alert('Assigned.');
+      try { await api(`/api/routines/${sel.value}/assign`, 'POST', { client_id: Number(b.dataset.assign) }); alert('Assigned.'); }
+      catch (e) { alert(e.message); }
     }));
   } else {
     $('#trainerCard').hidden = true;
@@ -167,7 +186,7 @@ $('#plateBtn').onclick = () => {
   $('#plateOut').textContent = target > bar ? `Per side: ${out.join(', ') || 'bar only'}` : 'Target must be over bar weight (20).';
 };
 $('#quickBtn').onclick = () => startWorkout(null, $('#quickTitle').value || 'Quick workout');
-$('#bwBtn').onclick = async () => { await api('/api/body-weight', 'POST', { date: $('#bwDate').value || new Date().toISOString().slice(0, 10), weight: Number($('#bwVal').value) }); loadAll(); };
+$('#bwBtn').onclick = async () => { try { await api('/api/body-weight', 'POST', { date: $('#bwDate').value || new Date().toISOString().slice(0, 10), weight: Number($('#bwVal').value) }); loadAll(); } catch (e) { alert(e.message); } };
 $('#registerBtn').onclick = async () => { try { await api('/api/auth/register', 'POST', { name: $('#name').value, email: $('#email').value, password: $('#password').value, role: $('#role').value }); boot(); } catch (e) { $('#authMsg').textContent = e.message; } };
 $('#loginBtn').onclick = async () => { try { await api('/api/auth/login', 'POST', { email: $('#email').value, password: $('#password').value }); boot(); } catch (e) { $('#authMsg').textContent = e.message; } };
 $('#logoutBtn').onclick = async () => { try { await api('/api/auth/logout', 'POST', {}); } catch {} location.reload(); };
